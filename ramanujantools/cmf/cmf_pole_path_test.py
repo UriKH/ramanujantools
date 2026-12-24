@@ -1,0 +1,176 @@
+"""
+Tests of the pole-aware path planning in `CMF.trajectory_matrix` (`CMF._plan_trajectory`).
+
+When a unit step of the first path hits a pole (an axis-matrix denominator that vanishes identically along the
+trajectory), the trajectory matrix used to be searched by trying block and axis permutations one by one, which
+blows up on large CMFs (Meijer-G G^{5,2}_{5,5}(1): more than 10 minutes for one ray).  The plan picks a pole-free
+path at once; the result must be exactly the matrix the old search gives.
+"""
+
+import signal
+
+import pytest
+import sympy as sp
+from flint import fmpq
+from sympy.abc import n
+
+from ramanujantools import Position
+from ramanujantools.cmf import CMF, MeijerG, pFq
+from ramanujantools.flint_core import NumericMatrix, SymbolicMatrix
+
+
+def _old_search(monkeypatch):
+    """Disable the plan, which leaves exactly the old exhaustive permutation search."""
+    monkeypatch.setattr(CMF, "_plan_trajectory", lambda *args: None, raising=False)
+    monkeypatch.setattr(
+        CMF, "_plan_diagonal_ordering", lambda *args: None, raising=False
+    )
+
+
+def _ray(cmf, values):
+    return Position(dict(zip(sorted(cmf.axes(), key=str), values)))
+
+
+def _count_products(monkeypatch):
+    counter = {"products": 0}
+    original = SymbolicMatrix.__mul__
+
+    def counting(self, other):
+        counter["products"] += 1
+        return original(self, other)
+
+    monkeypatch.setattr(SymbolicMatrix, "__mul__", counting)
+    return counter
+
+
+def _unit_path_product(cmf, start, trajectory):
+    """
+    Exact product of the axis matrices along some unit-step path from `start` by `trajectory` (numeric points),
+    found by a depth-first search that skips steps whose matrix has a pole.  Independent of `trajectory_matrix`.
+    """
+    axes = sorted(cmf.axes(), key=str)
+    lambdas = {}
+
+    def step(axis, sign, point):
+        if (axis, sign) not in lambdas:
+            lambdas[(axis, sign)] = NumericMatrix.lambda_from_rt(cmf.M(axis, sign))
+        try:
+            return lambdas[(axis, sign)](point)
+        except ZeroDivisionError:
+            return None
+
+    dead_ends = set()
+    total = {axis: trajectory[axis] for axis in axes}
+
+    def search(point, remaining):
+        if not any(remaining.values()):
+            return NumericMatrix.eye(cmf.rank())
+        key = tuple(remaining[axis] for axis in axes)
+        if key in dead_ends:
+            return None
+        order = sorted(
+            axes, key=lambda axis: -abs(remaining[axis]) / max(abs(total[axis]), 1)
+        )
+        for axis in order:
+            if remaining[axis] == 0:
+                continue
+            sign = remaining[axis] > 0
+            matrix = step(axis, sign, point)
+            if matrix is None:
+                continue
+            delta = 1 if sign else -1
+            rest = search(
+                {**point, axis: point[axis] + delta},
+                {**remaining, axis: remaining[axis] - delta},
+            )
+            if rest is not None:
+                return matrix * rest
+        dead_ends.add(key)
+        return None
+
+    result = search(dict(start), total)
+    assert result is not None, "no pole-free unit path"
+    return result
+
+
+def test_pfq_pole_ray_identical_to_old_search(monkeypatch):
+    # 3F2(1): x0+x1+x2-y0-y1 is constant along this ray; the old search needs 104 retries
+    cmf = pFq(3, 2, 1)
+    trajectory = _ray(cmf, (-1, 1, 2, 3, -1))
+    start = _ray(cmf, (1, 2, 1, 3, 2))
+    planned = cmf.trajectory_matrix(trajectory, start)
+    cmf._calculate_diagonal_matrix.cache_clear()
+    _old_search(monkeypatch)
+    old = cmf.trajectory_matrix(trajectory, start)
+    assert planned == old
+    assert [sp.srepr(cell) for cell in planned] == [sp.srepr(cell) for cell in old]
+
+
+def test_pfq_pole_ray_needs_few_products(monkeypatch):
+    cmf = pFq(3, 2, 1)
+    cmf._calculate_diagonal_matrix.cache_clear()
+    counter = _count_products(monkeypatch)
+    cmf.trajectory_matrix(_ray(cmf, (-1, 1, 2, 3, -1)), _ray(cmf, (1, 2, 1, 3, 2)))
+    # L1 = 8 unit steps; the old search needed 104 retries and several hundred products
+    assert counter["products"] <= 60
+
+
+def test_pfq_pole_free_ray_does_not_plan(monkeypatch):
+    cmf = pFq(3, 2, 1)
+
+    def fail(*args):
+        raise AssertionError("planned a pole-free ray")
+
+    monkeypatch.setattr(CMF, "_plan_trajectory", fail, raising=False)
+    monkeypatch.setattr(CMF, "_plan_diagonal_ordering", fail, raising=False)
+    cmf.trajectory_matrix(_ray(cmf, (1, 2, 1, 3, 2)), _ray(cmf, (1, 1, 1, 2, 2)))
+
+
+@pytest.mark.parametrize(
+    "trajectory",
+    [
+        (11, 12, -16, -17, 10, 0, 1, 2, -1, -2),  # the zeta(3) record ray, pole-free first path
+        (4, 5, -4, -6, 3, 1, 1, 0, 1, -1),  # old search: 24 block-order retries
+    ],
+)
+def test_meijer_g_rays_identical_to_old_search(monkeypatch, trajectory):
+    cmf = MeijerG(5, 2, 5, 5, 1)
+    ray = _ray(cmf, trajectory)
+    start = _ray(cmf, (1, 1, 0, 0, 2, 0, 0, 0, 0, 0))
+    planned = cmf.trajectory_matrix(ray, start)
+    cmf._calculate_diagonal_matrix.cache_clear()
+    _old_search(monkeypatch)
+    old = cmf.trajectory_matrix(ray, start)
+    assert [sp.srepr(cell) for cell in planned] == [sp.srepr(cell) for cell in old]
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="needs SIGALRM")
+def test_meijer_g_pole_ray_builds_quickly_and_exactly():
+    # G^{5,2}_{5,5}(1), Sigma a = Sigma b: the old search ran for more than 10 minutes on this ray
+    cmf = MeijerG(5, 2, 5, 5, 1)
+    trajectory = _ray(cmf, (5, 8, -7, -10, 5, -1, 5, 1, 0, -2))
+    start = _ray(cmf, (1, 1, 0, 0, 2, 0, 0, 0, 0, 0))
+
+    def timeout(*args):
+        raise TimeoutError("trajectory_matrix took more than 60 s")
+
+    previous = signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(60)
+    try:
+        matrix = cmf.trajectory_matrix(trajectory, start)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+    at = NumericMatrix.lambda_from_rt(matrix)
+    for value in (sp.Rational(1, 3), sp.Rational(-7, 5)):
+        point = {
+            axis: fmpq(int(v.p), int(v.q))
+            for axis, v in (
+                (axis, sp.Rational(start[axis] + value * trajectory[axis]))
+                for axis in cmf.axes()
+            )
+        }
+        assert at({n: fmpq(value.p, value.q)}) == _unit_path_product(
+            cmf, point, trajectory
+        )
