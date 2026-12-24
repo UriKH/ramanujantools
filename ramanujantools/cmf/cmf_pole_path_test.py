@@ -290,3 +290,17 @@ def test_any_planning_error_falls_back_to_old_search(monkeypatch, failing):
     monkeypatch.setattr(CMF, failing, broken)
     planned = cmf.trajectory_matrix(trajectory, start)
     assert [sp.srepr(cell) for cell in planned] == [sp.srepr(cell) for cell in old]
+
+
+@pytest.mark.parametrize("error", [TimeoutError, MemoryError])
+def test_planning_timeouts_are_not_swallowed(monkeypatch, error):
+    # a caller's time limit (e.g. SIGALRM raising TimeoutError) or a MemoryError must stop the build, not start the
+    # unbounded old search
+    cmf = pFq(3, 2, 1)
+
+    def raising(*args, **kwargs):
+        raise error("limit")
+
+    monkeypatch.setattr(CMF, "_is_pole_free", raising)
+    with pytest.raises(error):
+        cmf.trajectory_matrix(_ray(cmf, (-1, 1, 2, 3, -1)), _ray(cmf, (1, 2, 1, 3, 2)))
