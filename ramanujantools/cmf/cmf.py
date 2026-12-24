@@ -19,6 +19,14 @@ from ramanujantools.flint_core import (
 from ramanujantools.utils import batched, Batchable
 
 
+def _as_fmpq(value) -> fmpq:
+    """A rational number (fmpq, int, sympy Rational/Integer, ...) as `flint.fmpq`."""
+    if isinstance(value, fmpq):
+        return value
+    value = sp.Rational(value)
+    return fmpq(int(value.p), int(value.q))
+
+
 class _PlanBudgetExceeded(Exception):
     """The pole-aware path plan used up `CMF.PLAN_MAX_POLE_TESTS`; the caller falls back to the old search."""
 
@@ -335,7 +343,11 @@ class CMF(Printable):
             pass
 
         # A pole on the path: plan a pole-free axis ordering instead of trying up to dim! orderings blindly.
-        ordering = self._plan_diagonal_ordering(trajectory, [self._generic_point(start)])
+        ordering = self._safe_plan(
+            lambda: self._plan_diagonal_ordering(
+                trajectory, [self._generic_point(start)]
+            )
+        )
         if ordering is not None:
             try:
                 return self._diagonal_product(trajectory, start, ctx, ordering)
@@ -404,6 +416,17 @@ class CMF(Printable):
     # The plan never changes the matrix: it only chooses which valid path computes the same rational function
     # M(n); poles of M(n) at integer n (met by the walk) belong to M(n) itself and are the same for every path.
 
+    @staticmethod
+    def _safe_plan(plan):
+        """
+        Runs a path plan; any exception in it means "no plan", so the caller falls back to the old search.
+        Planning is only an optimisation and must never fail where the old search succeeds.
+        """
+        try:
+            return plan()
+        except Exception:  # noqa: BLE001 — see docstring
+            return None
+
     def _pole_denominator(self, axis: sp.Symbol, sign: bool):
         """
         The common denominator of `M(axis, sign)` as a FLINT polynomial over the free symbols of the CMF.
@@ -433,7 +456,7 @@ class CMF(Printable):
             point: a value (`flint.fmpq`) for every free symbol of the CMF.
         """
         denominator, symbols = self._pole_denominator(axis, sign)
-        return denominator(*[point[symbol] for symbol in symbols]) != 0
+        return denominator(*[_as_fmpq(point[symbol]) for symbol in symbols]) != 0
 
     def _generic_point(self, position: Position) -> dict:
         """
@@ -502,7 +525,7 @@ class CMF(Printable):
                 if all(self._is_pole_free(axis, sign, point) for point in current):
                     applied.append(axis)
                     moved = [
-                        {**point, axis: point[axis] + trajectory[axis]}
+                        {**point, axis: point[axis] + int(trajectory[axis])}
                         for point in current
                     ]
                     if search(done | {axis}, moved):
@@ -543,7 +566,7 @@ class CMF(Printable):
                     continue
                 multiplicity, diagonal = diagonals[index]
                 steps = Position(
-                    {axis: value for axis, value in diagonal.items() if value != 0}
+                    {axis: int(value) for axis, value in diagonal.items() if value != 0}
                 )
                 repetitions = [
                     {
@@ -633,7 +656,7 @@ class CMF(Printable):
 
         # A pole on the path: plan a pole-free block order and axis orderings (see "Pole-aware path planning")
         # instead of trying up to k! block orders blindly.
-        plan = self._plan_trajectory(diagonals, start)
+        plan = self._safe_plan(lambda: self._plan_trajectory(diagonals, start))
         if plan is not None:
             try:
                 return self._walk_diagonals(plan, start, ctx)
