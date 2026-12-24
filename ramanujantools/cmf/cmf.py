@@ -4,7 +4,6 @@ import itertools
 from functools import lru_cache
 
 import sympy as sp
-from flint import fmpq
 from sympy.abc import n
 from sympy.printing.defaults import Printable
 
@@ -19,10 +18,6 @@ from ramanujantools.flint_core import (
 from ramanujantools.utils import batched, Batchable
 
 
-class _PlanBudgetExceeded(Exception):
-    """The pole-aware path plan used up `CMF.PLAN_MAX_POLE_TESTS`; the caller falls back to the old search."""
-
-
 class CMF(Printable):
     r"""
     Represents a Conservative Matrix Field (CMF).
@@ -30,11 +25,6 @@ class CMF(Printable):
     A CMF is defined by a set of axes and their relevant matrices that satisfy the perservation quality:
     for every two axes x and y, $Mx(x, y) \cdot My(x+1, y) = My(x, y) \cdot Mx(x, y+1)$.
     """
-
-    #: Upper bound on the pole tests (one denominator evaluation each, ~10 µs) of one path plan.  A plan that needs
-    #: more gives up and the old exhaustive search runs, so planning never costs more than this bound on top of the
-    #: old behaviour.  Measured need: at most ~2e5 tests (G^{5,2}_{5,5}(1), L1 up to 486, starts on many poles).
-    PLAN_MAX_POLE_TESTS = 2_000_000
 
     def __init__(
         self,
@@ -328,284 +318,26 @@ class CMF(Printable):
         axes = list(trajectory.keys())
         all_paths = itertools.permutations(axes)
 
-        # The first ordering is tried as before, so a pole-free diagonal pays nothing extra.
-        try:
-            return self._diagonal_product(trajectory, start, ctx, next(all_paths))
-        except ZeroDivisionError:
-            pass
-
-        # A pole on the path: plan a pole-free axis ordering instead of trying up to dim! orderings blindly.
-        ordering = self._plan_diagonal_ordering(trajectory, [self._generic_point(start)])
-        if ordering is not None:
+        for axis_ordering in all_paths:
             try:
-                return self._diagonal_product(trajectory, start, ctx, ordering)
-            except ZeroDivisionError:
-                pass
+                position = start.copy()
+                result = SymbolicMatrix.eye(self.rank(), ctx)
 
-        for axis_ordering in all_paths:  # fallback: the old exhaustive search
-            try:
-                return self._diagonal_product(trajectory, start, ctx, axis_ordering)
+                for axis in reversed(axis_ordering):
+                    sign = trajectory[axis] >= 0
+                    current = SymbolicMatrix.from_sympy(self.M(axis, sign), ctx).subs(
+                        position
+                    )
+                    position[axis] += trajectory[axis]
+                    result *= current
+                return result
+
             except ZeroDivisionError:
                 continue
 
         raise ZeroDivisionError(
             "A singularity has occurred in every possible trajectory combination"
         )
-
-    def _diagonal_product(
-        self,
-        trajectory: Position,
-        start: Position,
-        ctx: FlintContext,
-        axis_ordering: tuple[sp.Symbol, ...],
-    ) -> SymbolicMatrix:
-        """
-        The product of the axis matrices of one simple diagonal step along one axis ordering.
-        The axes are applied in `reversed(axis_ordering)`.
-
-        Args:
-            trajectory: a simple diagonal (all values in {-1, 1}; zero entries removed).
-            start: the point the step starts from.
-            ctx: the FLINT context of the product.
-            axis_ordering: the order of the axes (applied reversed).
-        Returns:
-            The step matrix.
-        Raises:
-            ZeroDivisionError: if an axis matrix has a pole at the point it is applied at.
-        """
-        position = start.copy()
-        result = SymbolicMatrix.eye(self.rank(), ctx)
-        for axis in reversed(axis_ordering):
-            sign = trajectory[axis] >= 0
-            current = SymbolicMatrix.from_sympy(self.M(axis, sign), ctx).subs(position)
-            position[axis] += trajectory[axis]
-            result *= current
-        return result
-
-    # ------------------------------------------------------------------
-    #  Pole-aware path planning
-    # ------------------------------------------------------------------
-    #
-    # A symbolic step raises ZeroDivisionError when the denominator of an axis matrix vanishes identically at
-    # the (symbolic) point it is applied at.  That depends only on the order of the unit steps, so instead of
-    # trying the permutations of the diagonal blocks (up to k!) and of the axes (up to dim!) one by one, each
-    # rebuilding the symbolic products, the order is planned with exact rational arithmetic: every free symbol
-    # (the trajectory symbol, symbolic start coordinates, parameters) is replaced by a generic rational, and a
-    # unit step is allowed iff the denominator of its axis matrix is non-zero there.  A denominator that vanishes
-    # identically also vanishes at the generic point, so every path the symbolic product would reject is
-    # rejected by the plan.  (A plan may reject a few more paths; any valid path gives the same matrix, as the
-    # field is conservative.)  The plan is used only after the first ordering failed, and the old exhaustive
-    # search remains as a fallback.
-    #
-    # Bounds: both searches memoise dead ends by the set of blocks / axes already applied, so a plan visits at most
-    # 2^k block sets (k blocks) and, per block, 2^d axis sets (d axes), testing each step at the block's
-    # repetitions; `PLAN_MAX_POLE_TESTS` caps the total.  When no pole-free block path exists (or the cap is hit)
-    # the plan returns None and the old search runs unchanged, with the old result or the old ZeroDivisionError.
-    # The plan never changes the matrix: it only chooses which valid path computes the same rational function
-    # M(n); poles of M(n) at integer n (met by the walk) belong to M(n) itself and are the same for every path.
-
-    def _pole_denominator(self, axis: sp.Symbol, sign: bool):
-        """
-        The common denominator of `M(axis, sign)` as a FLINT polynomial over the free symbols of the CMF.
-        Cached per CMF instance (not pickled).
-
-        Returns:
-            (denominator, symbols): the polynomial and the symbols in its variable order.
-        """
-        cache = self.__dict__.setdefault("_pole_denominators_cache", {})
-        key = (axis, sign)
-        if key not in cache:
-            ctx = flint_ctx(self.free_symbols(), fmpz=False)
-            matrix = SymbolicMatrix.from_sympy(self.M(axis, sign), ctx)
-            cache[key] = (
-                matrix.scalar.denominator,
-                [sp.Symbol(name) for name in ctx.names()],
-            )
-        return cache[key]
-
-    def _is_pole_free(self, axis: sp.Symbol, sign: bool, point: dict) -> bool:
-        """
-        Whether `M(axis, sign)` has no pole at a numeric point.
-
-        Args:
-            axis: the axis.
-            sign: True for a forward step, False for a backward step.
-            point: a value (`flint.fmpq`) for every free symbol of the CMF.
-        """
-        denominator, symbols = self._pole_denominator(axis, sign)
-        return denominator(*[point[symbol] for symbol in symbols]) != 0
-
-    def _generic_point(self, position: Position) -> dict:
-        """
-        Maps a (symbolic) position to a numeric point: every free symbol of the position and of the CMF is
-        replaced by a fixed generic rational (distinct per symbol, not an integer).
-
-        Returns:
-            A dict from every free symbol of the CMF to a `flint.fmpq`.
-        """
-        symbols = sorted(
-            self.free_symbols().union(position.free_symbols()), key=str
-        )
-        generic = {
-            symbol: sp.Rational(1_000_003 + 7_919 * index, 104_729)
-            for index, symbol in enumerate(symbols)
-        }
-        point = {}
-        for symbol in self.free_symbols():
-            value = sp.Rational(
-                sp.sympify(position.get(symbol, symbol)).xreplace(generic)
-            )
-            point[symbol] = fmpq(int(value.p), int(value.q))
-        return point
-
-    def _plan_diagonal_ordering(
-        self, trajectory: Position, points: list[dict], budget: list[int] | None = None
-    ) -> tuple[sp.Symbol, ...] | None:
-        """
-        An axis ordering (in the convention of `_calculate_diagonal_matrix`) whose unit steps are pole-free when
-        the diagonal step starts at each of `points`.  Depth-first search, memoising dead ends by the set of
-        axes already applied.
-
-        Args:
-            trajectory: a simple diagonal (all values in {-1, 1}; zero entries removed).
-            points: numeric start points (see `_generic_point`).
-            budget: a one-element list with the pole tests left, shared with the caller; None = a fresh
-                `PLAN_MAX_POLE_TESTS` budget.
-        Returns:
-            The ordering, or None if there is none (or the fresh budget ran out).
-        Raises:
-            _PlanBudgetExceeded: if a shared budget ran out.
-        """
-        if budget is None:
-            try:
-                return self._plan_diagonal_ordering(
-                    trajectory, points, [self.PLAN_MAX_POLE_TESTS]
-                )
-            except _PlanBudgetExceeded:
-                return None
-        axes = [axis for axis, value in trajectory.items() if value != 0]
-        applied: list[sp.Symbol] = []
-        dead_ends: set[frozenset] = set()
-
-        def search(done: frozenset, current: list[dict]) -> bool:
-            if len(done) == len(axes):
-                return True
-            if done in dead_ends:
-                return False
-            for axis in reversed(axes):  # the old first ordering, if it is pole-free
-                if axis in done:
-                    continue
-                sign = trajectory[axis] >= 0
-                budget[0] -= len(current)
-                if budget[0] < 0:
-                    raise _PlanBudgetExceeded()
-                if all(self._is_pole_free(axis, sign, point) for point in current):
-                    applied.append(axis)
-                    moved = [
-                        {**point, axis: point[axis] + trajectory[axis]}
-                        for point in current
-                    ]
-                    if search(done | {axis}, moved):
-                        return True
-                    applied.pop()
-            dead_ends.add(done)
-            return False
-
-        if not search(frozenset(), points):
-            return None
-        return tuple(reversed(applied))
-
-    def _plan_trajectory(
-        self, diagonals: list[tuple[int, Position]], start: Position
-    ) -> list[tuple[int, Position, tuple[sp.Symbol, ...]]] | None:
-        """
-        A pole-free order of the diagonal blocks of a trajectory and an axis ordering per block, valid at every
-        repetition of the block.  Depth-first search, memoising dead ends by the set of blocks already applied.
-
-        Args:
-            diagonals: the diagonal decomposition `[(multiplicity, diagonal), ...]`.
-            start: the (symbolic) start point.
-        Returns:
-            `[(multiplicity, diagonal, axis_ordering), ...]` in application order, or None if there is none or the
-            search needs more than `PLAN_MAX_POLE_TESTS` pole tests.
-        """
-        plan = []
-        budget = [self.PLAN_MAX_POLE_TESTS]
-        dead_ends: set[frozenset] = set()
-
-        def search(done: frozenset, point: dict) -> bool:
-            if len(done) == len(diagonals):
-                return True
-            if done in dead_ends:
-                return False
-            for index in reversed(range(len(diagonals))):  # the old first order first
-                if index in done:
-                    continue
-                multiplicity, diagonal = diagonals[index]
-                steps = Position(
-                    {axis: value for axis, value in diagonal.items() if value != 0}
-                )
-                repetitions = [
-                    {
-                        **point,
-                        **{axis: point[axis] + j * value for axis, value in steps.items()},
-                    }
-                    for j in range(multiplicity)
-                ]
-                ordering = self._plan_diagonal_ordering(steps, repetitions, budget)
-                if ordering is None:
-                    continue
-                plan.append((multiplicity, diagonal, ordering))
-                after = {
-                    **point,
-                    **{
-                        axis: point[axis] + multiplicity * value
-                        for axis, value in steps.items()
-                    },
-                }
-                if search(done | {index}, after):
-                    return True
-                plan.pop()
-            dead_ends.add(done)
-            return False
-
-        try:
-            if not search(frozenset(), self._generic_point(start)):
-                return None
-        except _PlanBudgetExceeded:
-            return None
-        return plan
-
-    def _walk_diagonals(
-        self,
-        blocks: list[tuple[int, Position, tuple[sp.Symbol, ...] | None]],
-        start: Position,
-        ctx: FlintContext,
-    ) -> SymbolicMatrix:
-        """
-        The product of the diagonal blocks in application order.  A block with an axis ordering uses it;
-        a block without one (None) lets `_calculate_diagonal_matrix` choose.
-
-        Raises:
-            ZeroDivisionError: if a step hits a pole.
-        """
-        symbol = CMF.walk_symbol()
-        result = SymbolicMatrix.eye(self.rank(), ctx)
-        position = start.copy()
-        for multiplicity, diagonal, ordering in blocks:
-            if ordering is None:
-                block = self._trajectory_matrix_inner(diagonal, position, symbol)
-            else:
-                inner_start = self.trajectory_substitution(diagonal, position, symbol)
-                steps = Position(
-                    {axis: value for axis, value in diagonal.items() if value != 0}
-                )
-                block = self._diagonal_product(
-                    steps, inner_start, self.ctx(inner_start), ordering
-                )
-            result *= block.walk({symbol: 1}, multiplicity, {symbol: 0})
-            position += multiplicity * diagonal
-        return result
 
     def _work_symbolic(
         self,
@@ -619,34 +351,22 @@ class CMF(Printable):
         if trajectory.longest() <= 1:
             return self._calculate_diagonal_matrix(trajectory, start, ctx)
 
+        symbol = CMF.walk_symbol()
         diagonals = trajectory.diagonal_decomposition()
+
         all_diagonals = itertools.permutations(diagonals)
-
-        # The first block order is tried as before, so a pole-free trajectory pays nothing extra.
-        try:
-            first = next(all_diagonals)
-            return self._walk_diagonals(
-                [(m, d, None) for m, d in reversed(first)], start, ctx
-            )
-        except ZeroDivisionError:
-            pass
-
-        # A pole on the path: plan a pole-free block order and axis orderings (see "Pole-aware path planning")
-        # instead of trying up to k! block orders blindly.
-        plan = self._plan_trajectory(diagonals, start)
-        if plan is not None:
+        for diagonal_combination in all_diagonals:
             try:
-                return self._walk_diagonals(plan, start, ctx)
-            except ZeroDivisionError:
-                pass
+                result = SymbolicMatrix.eye(self.rank(), ctx)
+                position = start.copy()
+                for multiplicity, diagonal in reversed(diagonal_combination):
+                    result *= self._trajectory_matrix_inner(
+                        diagonal, position, symbol
+                    ).walk({symbol: 1}, multiplicity, {symbol: 0})
+                    distance = multiplicity * diagonal
+                    position += distance
+                return result
 
-        for diagonal_combination in all_diagonals:  # fallback: the old exhaustive search
-            try:
-                return self._walk_diagonals(
-                    [(m, d, None) for m, d in reversed(diagonal_combination)],
-                    start,
-                    ctx,
-                )
             except ZeroDivisionError:
                 continue
 
