@@ -420,10 +420,13 @@ class CMF(Printable):
     def _safe_plan(plan):
         """
         Runs a path plan; any exception in it means "no plan", so the caller falls back to the old search.
-        Planning is only an optimisation and must never fail where the old search succeeds.
+        Planning is only an optimisation and must never fail where the old search succeeds.  A caller's time limit
+        (`TimeoutError`) and `MemoryError` still propagate: they must stop the build, not start the old search.
         """
         try:
             return plan()
+        except (TimeoutError, MemoryError):
+            raise
         except Exception:  # noqa: BLE001 — see docstring
             return None
 
