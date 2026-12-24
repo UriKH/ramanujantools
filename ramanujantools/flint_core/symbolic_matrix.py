@@ -62,8 +62,10 @@ class SymbolicMatrix:
         return matrix
 
     def _normalize(self) -> None:
+        # The content (gcd of all entries) does not depend on the order; starting from the shortest entries
+        # usually reaches 1 after one cheap gcd instead of a gcd of two large entries.
         content = self.ctx.constant(0)
-        for polynomial in self.polynomials:
+        for polynomial in sorted(self.polynomials, key=len):
             content = content.gcd(polynomial)
             if content == 1:
                 return
@@ -247,6 +249,45 @@ class SymbolicMatrix:
         Substitutes symbols in the matrix.
         """
         return self._subs(substitutions, normalize=True)
+
+    def compose_into(self, substitutions: dict, ctx: FlintContext) -> SymbolicMatrix:
+        """
+        Substitutes symbols and moves the matrix into another context in one step.
+
+        Every symbol of `self.ctx` is replaced by its value in `substitutions`, or kept as itself (then `ctx` must
+        have it).  Equal to `self.subs(substitutions)` as a matrix, but the result lives in `ctx`, which may hold
+        far fewer symbols (e.g. only the trajectory symbol), so later products and gcds are cheaper.
+
+        Args:
+            substitutions: symbol -> SymPy polynomial over the symbols of `ctx`.
+            ctx: the target context, of the same coefficient kind (fmpz / fmpq) as `self.ctx`.
+        Returns:
+            The substituted matrix in `ctx`, normalized as by `subs`.
+        Raises:
+            ZeroDivisionError: if the substitution makes the scalar denominator vanish (a pole).
+        """
+        convert = flint_converter(ctx)
+        generators = dict(zip(ctx.names(), ctx.gens()))
+        values = {str(symbol): value for symbol, value in substitutions.items()}
+        composition = [
+            convert(values[name]) if name in values else generators[name]
+            for name in self.ctx.names()
+        ]
+        scalar = FlintRational(
+            self.scalar.numerator.compose(*composition, ctx=ctx),
+            self.scalar.denominator.compose(*composition, ctx=ctx),
+            ctx,
+        )
+        return SymbolicMatrix._from_polynomials(
+            self.rows(),
+            self.cols(),
+            [
+                polynomial.compose(*composition, ctx=ctx)
+                for polynomial in self.polynomials
+            ],
+            scalar,
+            normalize=True,
+        )
 
     def shift(self, symbol: sp.Symbol, amount: int) -> SymbolicMatrix:
         """Apply an invertible integer shift without recomputing matrix content."""
