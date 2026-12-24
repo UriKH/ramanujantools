@@ -236,3 +236,71 @@ def test_planned_matrix_at_integer_points():
         assert value == expected
         checked += 1
     assert checked >= 2
+
+
+def test_pole_ray_with_sympy_integer_steps(monkeypatch):
+    # RD passes sympy Integers; fmpq + sympy.Integer is a sympy Rational, which FLINT cannot evaluate
+    cmf = pFq(3, 2, 1)
+    axes = sorted(cmf.axes(), key=str)
+    trajectory = Position(dict(zip(axes, map(sp.Integer, (-1, 1, 2, 3, -1)))))
+    start = Position(dict(zip(axes, map(sp.Integer, (1, 2, 1, 3, 2)))))
+    planned = cmf.trajectory_matrix(trajectory, start)
+    cmf._calculate_diagonal_matrix.cache_clear()
+    _old_search(monkeypatch)
+    old = cmf.trajectory_matrix(trajectory, start)
+    assert [sp.srepr(cell) for cell in planned] == [sp.srepr(cell) for cell in old]
+
+
+def test_diagonal_pole_with_sympy_integer_steps(monkeypatch):
+    # a simple diagonal (all |steps| <= 1) whose first ordering meets a pole: the axis-ordering plan runs
+    cmf = pFq(4, 3, 1)
+    axes = sorted(cmf.axes(), key=str)
+    trajectory = Position(dict(zip(axes, map(sp.Integer, (1, 0, 1, -1, -1, 1, 0)))))
+    start = Position(dict(zip(axes, map(sp.Integer, (2, 1, 1, 1, 2, 2, 2)))))
+    plans = []
+    original = CMF._plan_diagonal_ordering
+
+    def spy(self, *args):
+        plans.append(original(self, *args))
+        return plans[-1]
+
+    monkeypatch.setattr(CMF, "_plan_diagonal_ordering", spy)
+    planned = cmf.trajectory_matrix(trajectory, start)
+    monkeypatch.undo()
+    cmf._calculate_diagonal_matrix.cache_clear()
+    _old_search(monkeypatch)
+    old = cmf.trajectory_matrix(trajectory, start)
+    assert [sp.srepr(cell) for cell in planned] == [sp.srepr(cell) for cell in old]
+
+
+@pytest.mark.parametrize("failing", ["_is_pole_free", "_generic_point"])
+def test_any_planning_error_falls_back_to_old_search(monkeypatch, failing):
+    # planning must never fail where the old search succeeds: any exception in it means "no plan"
+    cmf = pFq(3, 2, 1)
+    trajectory = _ray(cmf, (-1, 1, 2, 3, -1))
+    start = _ray(cmf, (1, 2, 1, 3, 2))
+    _old_search(monkeypatch)
+    old = cmf.trajectory_matrix(trajectory, start)
+    monkeypatch.undo()
+    cmf._calculate_diagonal_matrix.cache_clear()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("planning failure")
+
+    monkeypatch.setattr(CMF, failing, broken)
+    planned = cmf.trajectory_matrix(trajectory, start)
+    assert [sp.srepr(cell) for cell in planned] == [sp.srepr(cell) for cell in old]
+
+
+@pytest.mark.parametrize("error", [TimeoutError, MemoryError])
+def test_planning_timeouts_are_not_swallowed(monkeypatch, error):
+    # a caller's time limit (e.g. SIGALRM raising TimeoutError) or a MemoryError must stop the build, not start the
+    # unbounded old search
+    cmf = pFq(3, 2, 1)
+
+    def raising(*args, **kwargs):
+        raise error("limit")
+
+    monkeypatch.setattr(CMF, "_is_pole_free", raising)
+    with pytest.raises(error):
+        cmf.trajectory_matrix(_ray(cmf, (-1, 1, 2, 3, -1)), _ray(cmf, (1, 2, 1, 3, 2)))
