@@ -159,3 +159,43 @@ def test_symbolic_matrix_compose_into_smaller_context():
     composed = matrix.compose_into(position, small)
     assert composed.ctx is small
     assert composed.to_rt() == matrix.subs(position).to_rt()
+
+
+def test_single_repetition_blocks_built_without_walk_symbol(monkeypatch):
+    # every diagonal block of this ray is walked once: no product needs the walk symbol
+    cmf = _fresh(pFq(3, 2, 1))
+    walk = str(CMF.walk_symbol())
+    with_walk = []
+    original = SymbolicMatrix.__mul__
+
+    def recording(self, other):
+        if isinstance(other, SymbolicMatrix) and walk in self.ctx.names():
+            index = self.ctx.names().index(walk)
+            for matrix in (self, other):
+                if any(p.degrees()[index] > 0 for p in matrix.polynomials if p != 0):
+                    with_walk.append(matrix)
+        return original(self, other)
+
+    monkeypatch.setattr(SymbolicMatrix, "__mul__", recording)
+    cmf.trajectory_matrix(_ray(cmf, (1, 2, 3, 4, 5)), _ray(cmf, (1, 2, 1, 3, 2)))
+    assert with_walk == []
+
+
+def test_single_block_with_pole_falls_back_to_walk_symbol(monkeypatch):
+    # start on the poles x = y: a once-walked block meets a pole at walk = 0 and is built with the walk symbol
+    cmf = _fresh(pFq(3, 2, 1))
+    trajectory, start = _ray(cmf, (4, 2, 8, 1, 13)), _ray(cmf, (1, 1, 1, 1, 1))
+    results = []
+    original = getattr(CMF, "_single_block", None)
+    assert original is not None
+
+    def spy(self, *args):
+        results.append(original(self, *args))
+        return results[-1]
+
+    monkeypatch.setattr(CMF, "_single_block", spy)
+    matrix = cmf.trajectory_matrix(trajectory, start)
+    assert None in results
+    monkeypatch.setattr(CMF, "_single_block", lambda self, *args: None)
+    _fresh(cmf)
+    assert matrix == cmf.trajectory_matrix(trajectory, start)
