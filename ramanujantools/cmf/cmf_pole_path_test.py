@@ -174,3 +174,65 @@ def test_meijer_g_pole_ray_builds_quickly_and_exactly():
         assert at({n: fmpq(value.p, value.q)}) == _unit_path_product(
             cmf, point, trajectory
         )
+
+
+def test_plan_budget_exhausted_falls_back_to_old_search(monkeypatch):
+    # a plan that needs more than PLAN_MAX_POLE_TESTS pole tests gives up; the old search then gives the same matrix
+    cmf = pFq(3, 2, 1)
+    trajectory = _ray(cmf, (-1, 1, 2, 3, -1))
+    start = _ray(cmf, (1, 2, 1, 3, 2))
+    _old_search(monkeypatch)
+    old = cmf.trajectory_matrix(trajectory, start)
+    monkeypatch.undo()
+    cmf._calculate_diagonal_matrix.cache_clear()
+
+    monkeypatch.setattr(CMF, "PLAN_MAX_POLE_TESTS", 1, raising=False)
+    plans = []
+    original = CMF._plan_trajectory
+
+    def spy(self, *args):
+        plans.append(original(self, *args))
+        return plans[-1]
+
+    monkeypatch.setattr(CMF, "_plan_trajectory", spy)
+    capped = cmf.trajectory_matrix(trajectory, start)
+    assert plans == [None]
+    assert [sp.srepr(cell) for cell in capped] == [sp.srepr(cell) for cell in old]
+
+
+def test_no_pole_free_path_raises_like_old_search(monkeypatch):
+    # every path of the old search hits a pole here; the plan finds none either and the old error is raised
+    cmf = pFq(3, 2, 1)
+    trajectory = _ray(cmf, (1, -2, 0, -2, 1))
+    start = _ray(cmf, (1, 2, 1, 3, 2))
+    with pytest.raises(ZeroDivisionError):
+        cmf.trajectory_matrix(trajectory, start)
+    cmf._calculate_diagonal_matrix.cache_clear()
+    _old_search(monkeypatch)
+    with pytest.raises(ZeroDivisionError):
+        cmf.trajectory_matrix(trajectory, start)
+
+
+def test_planned_matrix_at_integer_points():
+    # the plan tests poles at a generic n, but the walk uses integer n: M(k) must equal an exact unit-step product
+    # from start + k*T to start + (k+1)*T wherever both are defined (same rational function, path independence).
+    # At some integer k every unit path hits a pole that cancels in M(k); those k are skipped.
+    cmf = pFq(3, 2, 1)
+    trajectory = _ray(cmf, (-1, 1, 2, 3, -1))
+    start = _ray(cmf, (1, 2, 1, 3, 2))
+    matrix = cmf.trajectory_matrix(trajectory, start)
+    at = NumericMatrix.lambda_from_rt(matrix)
+    checked = 0
+    for k in range(6):
+        try:
+            value = at({n: fmpq(k)})
+        except ZeroDivisionError:  # M(n) itself has a pole at n = k (the same for every path)
+            continue
+        point = {axis: fmpq(int(start[axis] + k * trajectory[axis])) for axis in cmf.axes()}
+        try:
+            expected = _unit_path_product(cmf, point, trajectory)
+        except AssertionError:  # every unit path hits an integer pole that M(k) itself does not have
+            continue
+        assert value == expected
+        checked += 1
+    assert checked >= 2
