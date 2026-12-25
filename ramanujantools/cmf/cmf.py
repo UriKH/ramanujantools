@@ -4,7 +4,7 @@ import itertools
 from functools import lru_cache
 
 import sympy as sp
-from flint import fmpq
+from flint import fmpq, fmpz_mpoly_ctx
 from sympy.abc import n
 from sympy.printing.defaults import Printable
 
@@ -17,6 +17,21 @@ from ramanujantools.flint_core import (
 )
 
 from ramanujantools.utils import batched, Batchable
+
+
+def _is_integer_polynomial(value) -> bool:
+    """
+    Whether `value` is a polynomial with integer coefficients in its free symbols (exact, no `sp.simplify`;
+    a cheaper `Position.is_polynomial` for the linear positions of a walk).
+    """
+    value = sp.sympify(value)
+    if value.is_Number:
+        return bool(value.is_Integer)
+    try:
+        polynomial = sp.Poly(value, *sorted(value.free_symbols, key=str))
+    except sp.PolynomialError:
+        return False
+    return all(coefficient.is_Integer for coefficient in polynomial.coeffs())
 
 
 def _as_fmpq(value) -> fmpq:
@@ -176,10 +191,19 @@ class CMF(Printable):
     def free_symbols(self) -> set[sp.Symbol]:
         """
         Returns all symbolic variables of the CMF, both axes and parameters.
+        Computed once per CMF instance (the matrices are fixed at construction; the cache is not pickled).
         """
-        return set.union(
-            *list(map(lambda matrix: matrix.free_symbols, self.matrices.values()))
-        )
+        cached = self.__dict__.get("_free_symbols_cache")
+        if cached is None:
+            cached = frozenset(
+                set.union(
+                    *list(
+                        map(lambda matrix: matrix.free_symbols, self.matrices.values())
+                    )
+                )
+            )
+            self.__dict__["_free_symbols_cache"] = cached
+        return set(cached)
 
     def dim(self) -> int:
         """
@@ -307,6 +331,46 @@ class CMF(Printable):
         )
         return flint_ctx(free_symbols, fmpz=start.is_polynomial())
 
+    #: Bound on the per-CMF cache of `_work_ctx` (one entry per distinct start position; cleared when full).
+    WORK_CTX_CACHE_SIZE = 1024
+
+    def _work_ctx(self, position: Position) -> FlintContext:
+        """
+        The FLINT context of the symbolic products of a walk from `position`: only the symbols left after the axis
+        matrices are substituted at `position` — the free symbols of the position (e.g. the trajectory symbol), the
+        CMF's parameters, axes the position leaves free, and the walk symbol.  Smaller than `ctx(position)`, which
+        holds every axis of the CMF, so products and gcds are cheaper; the matrices are the same.
+        The coefficient kind is chosen as in `ctx`: fmpz iff the position is polynomial over the integers.
+        """
+        position = Position(position) if position else Position()
+        cache = self.__dict__.setdefault("_work_ctx_cache", {})
+        key = tuple(sorted(position.items(), key=lambda item: str(item[0])))
+        if key not in cache:
+            if len(cache) >= self.WORK_CTX_CACHE_SIZE:
+                cache.clear()
+            symbols = (
+                (self.free_symbols() - set(position.keys()))
+                | position.free_symbols()
+                | {CMF.walk_symbol()}
+            )
+            cache[key] = flint_ctx(
+                symbols, fmpz=all(_is_integer_polynomial(v) for v in position.values())
+            )
+        return cache[key]
+
+    def _axis_symbolic(self, axis: sp.Symbol, sign: bool, fmpz: bool) -> SymbolicMatrix:
+        """
+        `M(axis, sign)` as a SymbolicMatrix over the CMF's own free symbols, converted once per CMF instance
+        (fmpz or fmpq coefficients; the cache is not pickled).  Substitute it with `compose_into`.
+        """
+        cache = self.__dict__.setdefault("_axis_symbolic_cache", {})
+        key = (axis, sign, fmpz)
+        if key not in cache:
+            cache[key] = SymbolicMatrix.from_sympy(
+                self.M(axis, sign), flint_ctx(self.free_symbols(), fmpz=fmpz)
+            )
+        return cache[key]
+
     @lru_cache
     def _calculate_diagonal_matrix(
         self, trajectory: Position, start: Position, ctx: FlintContext
@@ -387,9 +451,10 @@ class CMF(Printable):
         """
         position = start.copy()
         result = SymbolicMatrix.eye(self.rank(), ctx)
+        fmpz = isinstance(ctx, fmpz_mpoly_ctx)
         for axis in reversed(axis_ordering):
             sign = trajectory[axis] >= 0
-            current = SymbolicMatrix.from_sympy(self.M(axis, sign), ctx).subs(position)
+            current = self._axis_symbolic(axis, sign, fmpz).compose_into(position, ctx)
             position[axis] += trajectory[axis]
             result *= current
         return result
@@ -627,7 +692,7 @@ class CMF(Printable):
                     {axis: value for axis, value in diagonal.items() if value != 0}
                 )
                 block = self._diagonal_product(
-                    steps, inner_start, self.ctx(inner_start), ordering
+                    steps, inner_start, self._work_ctx(inner_start), ordering
                 )
             result *= block.walk({symbol: 1}, multiplicity, {symbol: 0})
             position += multiplicity * diagonal
@@ -641,7 +706,7 @@ class CMF(Printable):
         """
         Internal work logic. Do not use directly.
         """
-        ctx = self.ctx(start)
+        ctx = self._work_ctx(start)
         if trajectory.longest() <= 1:
             return self._calculate_diagonal_matrix(trajectory, start, ctx)
 
@@ -688,7 +753,7 @@ class CMF(Printable):
         """
         Internal work logic. Do not use directly.
         """
-        ctx = self.ctx(start)
+        ctx = self._work_ctx(start)
         if trajectory.longest() <= 1:
             matrix = self._calculate_diagonal_matrix(trajectory, start, ctx).factor()
             return NumericMatrix.lambda_from_rt(matrix)(start)
