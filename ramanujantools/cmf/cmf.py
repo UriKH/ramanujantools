@@ -684,6 +684,12 @@ class CMF(Printable):
         result = SymbolicMatrix.eye(self.rank(), ctx)
         position = start.copy()
         for multiplicity, diagonal, ordering in blocks:
+            if multiplicity == 1:
+                block = self._single_block(diagonal, position, ordering)
+                if block is not None:
+                    result *= block
+                    position += diagonal
+                    continue
             if ordering is None:
                 block = self._trajectory_matrix_inner(diagonal, position, symbol)
             else:
@@ -697,6 +703,33 @@ class CMF(Printable):
             result *= block.walk({symbol: 1}, multiplicity, {symbol: 0})
             position += multiplicity * diagonal
         return result
+
+    def _single_block(
+        self,
+        diagonal: Position,
+        position: Position,
+        ordering: tuple[sp.Symbol, ...] | None,
+    ) -> SymbolicMatrix | None:
+        """
+        A diagonal block walked once, built directly at `position`: the product of its unit steps along `ordering`
+        (None = the first ordering, as `_calculate_diagonal_matrix` tries it).  Equal to the block built with the
+        walk symbol and substituted at walk = 0, but without the walk symbol the polynomials have one variable
+        fewer, so the products are cheaper.
+
+        Returns:
+            The block, or None if a step of this ordering has a pole at `position` (the caller then builds the
+            block with the walk symbol as before, where such a pole may cancel).  No other ordering is tried here,
+            so this never starts the exhaustive ordering search.
+        """
+        steps = Position({axis: value for axis, value in diagonal.items() if value != 0})
+        if ordering is None:
+            ordering = tuple(steps.keys())
+        try:
+            return self._diagonal_product(
+                steps, position, self._work_ctx(position), ordering
+            )
+        except ZeroDivisionError:
+            return None
 
     def _work_symbolic(
         self,
