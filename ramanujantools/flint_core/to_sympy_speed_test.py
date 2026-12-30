@@ -15,7 +15,9 @@ def _count_expr_mul(monkeypatch):
     original = sp.Expr.__mul__
 
     def counting(self, other):
-        calls.append(1)
+        # Products of two non-number expressions; one Mul multiplies numbers into terms internally.
+        if not (self.is_Number or getattr(other, "is_Number", True)):
+            calls.append(1)
         return original(self, other)
 
     monkeypatch.setattr(sp.Expr, "__mul__", counting)
@@ -42,7 +44,7 @@ def test_polynomial_conversion_does_not_build_sympy_poly(monkeypatch):
     for fmpz in (True, False):
         ctx = flint_ctx({x, y}, fmpz)
         a, b = ctx.gens()
-        poly = 3 * a**2 * b - 7 * b + 5 if fmpz else a**2 * b / 3 - 7 * b + sp.Rational(5, 2)
+        poly = 3 * a**2 * b - 7 * b + 5 if fmpz else a**2 * b / 3 - 7 * b + flint.fmpq(5, 2)
         expected = 3 * x**2 * y - 7 * y + 5 if fmpz else x**2 * y / 3 - 7 * y + sp.Rational(5, 2)
         assert flint_to_sympy(poly, factor=False) == expected
         assert flint_to_sympy(ctx.constant(0), factor=False) == 0
