@@ -11,6 +11,7 @@ from ramanujantools import Position
 from ramanujantools.flint_core.context import (
     FlintContext,
     flint_converter,
+    flint_factors_to_sympy,
     flint_to_sympy,
     _flint_composition,
     _fmpz_mpoly_to_fmpz_poly,
@@ -311,6 +312,8 @@ class SymbolicMatrix:
 
     def to_rt(self, factor: bool = False) -> rt.Matrix:
         """Convert to a ramanujantools Matrix, optionally factoring entries."""
+        if factor:
+            return self._to_rt_factored()
         scalar = self.scalar.to_sympy(factor=factor)
         polynomials = [
             flint_to_sympy(polynomial, factor=factor) for polynomial in self.polynomials
@@ -319,8 +322,6 @@ class SymbolicMatrix:
             values = [sp.S.Zero] * len(polynomials)
         elif scalar == 1:
             values = polynomials
-        elif factor:
-            values = [scalar * polynomial for polynomial in polynomials]
         else:
             values = [
                 sp.S.Zero
@@ -332,6 +333,22 @@ class SymbolicMatrix:
                 )
                 for polynomial in polynomials
             ]
+        return rt.Matrix(self.rows(), self.cols(), values)
+
+    def _to_rt_factored(self) -> rt.Matrix:
+        # Each entry is scalar numerator factors * polynomial factors / scalar denominator factors, built with one
+        # sp.Mul (multiplying the factors one at a time re-flattens a growing product every time).
+        if self.scalar.numerator == 0:
+            return rt.Matrix(self.rows(), self.cols(), [sp.S.Zero] * len(self.polynomials))
+        scalar_factors = flint_factors_to_sympy(self.scalar.numerator) + [
+            sp.Pow(factor, -1) for factor in flint_factors_to_sympy(self.scalar.denominator)
+        ]
+        values = [
+            sp.S.Zero
+            if polynomial == 0
+            else sp.Mul(*scalar_factors, *flint_factors_to_sympy(polynomial))
+            for polynomial in self.polynomials
+        ]
         return rt.Matrix(self.rows(), self.cols(), values)
 
     @batched("iterations")
