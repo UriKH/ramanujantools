@@ -105,17 +105,21 @@ def _flint_polynomial_to_sympy(poly) -> sp.Expr:
     if len(symbols) == 1 and isinstance(poly, flint.fmpz_mpoly):
         return _fmpz_poly_to_sympy(_fmpz_mpoly_to_fmpz_poly(poly), symbols[0])
 
-    coefficients = {
-        monomial: (
+    # Built term by term (the same expression sympy.Poly.as_expr gives, without constructing a Poly).
+    terms = []
+    for monomial, coefficient in poly.terms():
+        coefficient = (
             sp.Integer(int(coefficient))
             if isinstance(coefficient, flint.fmpz)
             else sp.Rational(int(coefficient.numerator), int(coefficient.denominator))
         )
-        for monomial, coefficient in poly.terms()
-    }
-    if not coefficients:
-        return sp.S.Zero
-    return sp.Poly.from_dict(coefficients, *symbols).as_expr()
+        powers = [
+            symbol if exponent == 1 else symbol**exponent
+            for symbol, exponent in zip(symbols, monomial)
+            if exponent
+        ]
+        terms.append(sp.Mul(coefficient, *powers))
+    return sp.Add(*terms)
 
 
 def flint_to_sympy(
@@ -134,9 +138,17 @@ def flint_to_sympy(
         convert = _flint_polynomial_to_sympy
     if not factor:
         return convert(poly)
+    return sp.Mul(*flint_factors_to_sympy(poly, convert))
 
+
+def flint_factors_to_sympy(poly, convert=None) -> list[sp.Expr]:
+    """
+    Factors a FLINT polynomial and returns its factors as SymPy expressions (content first, then each irreducible
+    factor raised to its multiplicity), so a caller multiplies them in one ``sp.Mul`` instead of one at a time.
+    """
+    if convert is None:
+        convert = _flint_polynomial_to_sympy
     content, factors = poly.factor()
-    result = sp.sympify(content)
-    for polynomial, multiplicity in factors:
-        result *= convert(polynomial) ** multiplicity
-    return result
+    return [sp.sympify(content)] + [
+        convert(polynomial) ** multiplicity for polynomial, multiplicity in factors
+    ]
